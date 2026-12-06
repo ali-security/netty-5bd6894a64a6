@@ -17,7 +17,10 @@ package io.netty.channel.epoll;
 
 import io.netty.channel.socket.SocketProtocolFamily;
 import io.netty.testsuite.transport.socket.DatagramMulticastTest;
+import org.junit.jupiter.api.Disabled;
 
+@Disabled("IPv4-mapped multicast from an IPv6 socket is unroutable (Network is unreachable) on the "
+        + "CI container's Docker IPv6 network")
 public class EpollDatagramMulticastIpv6WithIpv4AddrTest extends DatagramMulticastTest {
 
     @Override

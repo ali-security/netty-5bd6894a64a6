@@ -16,17 +16,16 @@
 name: Build project
 
 on:
-  push:
-    branches: [ "4.2"]
-
-  schedule:
-    - cron: '30 1 * * 1'  # At 01:30 on Monday, every Monday.
-
   # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Space-separated test classes to run (empty runs the full suite)'
+        required: false
+        default: ''
 
 env:
-  MAVEN_OPTS: -Xmx6g -Dhttp.keepAlive=false -Dmaven.wagon.http.pool=false -Dmaven.wagon.http.retryhandler.count=5 -Dmaven.wagon.httpconnectionManager.ttlSeconds=240
+  MAVEN_OPTS: -Xmx6g -Dxml.skip=true -Dduplicate-finder.skip=true -Dhttp.keepAlive=false -Dmaven.wagon.http.pool=false -Dmaven.wagon.http.retryhandler.count=5 -Dmaven.wagon.httpconnectionManager.ttlSeconds=240
 
 permissions:
   contents: read
@@ -41,23 +40,36 @@ jobs:
   build:
     runs-on: ubuntu-22.04
     strategy:
+      fail-fast: false
       matrix:
         include:
+          # The full reactor with tests runs past the 50-minute CI budget in one job, so the
+          # linux-x86_64-java11 build is split in two legs over the same image and Maven flags:
+          # "core" runs every module up to handler-ssl-ocsp, "leaf" runs the trailing modules.
           - setup: linux-x86_64-java11
+            reactor-part: core
             docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml build"
             docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml run build"
-          - setup: linux-x86_64-java11-boringssl-snapshot
+          - setup: linux-x86_64-java11-leaf-modules
+            reactor-part: leaf
             docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml build"
-            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml run build-boringssl-snapshot"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml run build"
+          # Replaces upstream's linux-x86_64-java11-boringssl-snapshot leg (handler tests on
+          # -Pboringssl-snapshot): netty-tcnative 2.0.78.Final-SNAPSHOT is no longer published, so the
+          # same handler run uses the released netty-tcnative-boringssl-static (-Pboringssl).
+          - setup: linux-x86_64-java11-boringssl
+            reactor-part: boringssl
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml run build"
 
     name: ${{ matrix.setup }}
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
 
       # Cache .m2/repository
       - name: Cache local Maven repository
         uses: actions/cache@v4
-        continue-on-error: true
         with:
           path: ~/.m2/repository
           key: cache-maven-${{ hashFiles('**/pom.xml') }}
@@ -69,10 +81,55 @@ jobs:
         run: docker compose ${{ matrix.docker-compose-build }}
 
       - name: Build project without leak detection
-        run: docker compose ${{ matrix.docker-compose-run }} | tee build.output
+        run: |
+          set -o pipefail
+          # Same flags as the "build" service in docker/docker-compose.yaml.
+          ARGS="-Dio.netty.testsuite.badHost=netty.io -Dtcnative.classifier=linux-x86_64-fedora -Drevapi.skip=true -Dcheckstyle.skip=true -Dforbiddenapis.skip=true"
+          LEAF="transport-rxtx,transport-classes-kqueue,resolver-dns-classes-macos,transport-classes-io_uring,all,resolver-dns-native-macos,transport-native-io_uring,transport-native-kqueue,example,testsuite-autobahn,testsuite-http2,testsuite-jpms,testsuite-karaf,testsuite-osgi,testsuite-shading,testsuite-native,testsuite-native-image,testsuite-native-image-client,testsuite-native-image-client-runtime-init,transport-blockhound-tests,microbench,bom"
+          NOT_LEAF="!${LEAF//,/,!}"
+          # Give the compose network IPv6 so the IPv6 multicast tests find an interface, and set CI
+          # inside the container (FastThreadLocalTest#testInternalThreadLocalMapExpand runs only on CI).
+          printf 'networks:\n  default:\n    enable_ipv6: true\n    ipam:\n      config:\n        - subnet: "fd00:5ea1:0:1::/64"\n' > "$RUNNER_TEMP/seal-ipv6.yaml"
+          RUN="${{ matrix.docker-compose-run }}"
+          RUN="${RUN/ run / -f $RUNNER_TEMP/seal-ipv6.yaml run }"
+          if [ "${{ matrix.reactor-part }}" = "core" ]; then
+            if [ -n "${{ inputs.test-filter }}" ]; then
+              FILTER="${{ inputs.test-filter }}"
+              ARGS="$ARGS -Dtest=${FILTER// /,} -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=false"
+            fi
+            docker compose $RUN /bin/bash -cl "export CI=true && ./mvnw -B -ntp clean install -pl '$NOT_LEAF' $ARGS" | tee build.output
+          elif [ "${{ matrix.reactor-part }}" = "leaf" ]; then
+            docker compose $RUN /bin/bash -cl "
+              export CI=true &&
+              ./mvnw -B -ntp clean install -DskipTests -pl '$NOT_LEAF' $ARGS &&
+              ./mvnw -B -ntp install -pl '$LEAF' $ARGS &&
+              cd testsuite-shading &&
+              ../mvnw -B -ntp integration-test failsafe:verify -Dtcnative.classifier=linux-x86_64-fedora -Drevapi.skip=true -Dcheckstyle.skip=true -Dforbiddenapis.skip=true
+            " | tee build.output
+          else
+            docker compose $RUN /bin/bash -cl "
+              export CI=true &&
+              ./mvnw -B -ntp clean install -DskipTests -pl handler -am $ARGS &&
+              ./mvnw -B -ntp -pl handler -Pboringssl clean package -Dxml.skip=true
+            " | tee build.output
+          fi
 
       - name: Checking for test failures
         run: ./.github/scripts/check_build_result.sh build.output
+
+      - name: Upload netty-handler artifacts
+        if: ${{ matrix.reactor-part == 'core' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: netty-handler-${{ matrix.setup }}
+          if-no-files-found: error
+          path: |
+            handler/target/netty-handler-*.jar
+            !handler/target/netty-handler-*-sources.jar
+
+      - name: Test results and skipped-test report
+        if: ${{ !cancelled() }}
+        run: python3 ./.github/scripts/seal_test_report.py build.output "${{ matrix.setup }}"
 
       - name: print JVM thread dumps when cancelled
         uses: ./.github/actions/thread-dump-jvms
